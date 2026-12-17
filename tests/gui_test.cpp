@@ -54,7 +54,8 @@ int main(int argc, char** argv) {
     auto* add = child<QPushButton>(&window, "primary");
     auto* edit = child<QPushButton>(&window, "edit");
     auto* remove = child<QPushButton>(&window, "danger");
-    check(table->rowCount() == 0 && !edit->isEnabled(), "Empty directory");
+    check(table->rowCount() == 0 && table->columnCount() == 8 && table->isVisible()
+          && !edit->isEnabled(), "Empty directory");
     preview(&window, "empty");
 
     QTimer::singleShot(0, [] {
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
         save->click();
     });
     add->click();
-    check(table->rowCount() == 1 && table->item(0, 3)->text().contains("88129999999"), "Adding numbers");
+    check(table->rowCount() == 1 && table->item(0, 6)->text().contains("Домашний: 88129999999"), "Adding numbers");
     QTimer::singleShot(0, [] {
         auto* form = QApplication::activeModalWidget();
         child<QLineEdit>(form, "field0")->setText("Иван");
@@ -85,23 +86,35 @@ int main(int argc, char** argv) {
         child<QPushButton>(form, "primary")->click();
     });
     add->click();
-    check(table->rowCount() == 2 && table->item(0, 0)->text() == "Белов", "Ascending sort");
+    check(table->rowCount() == 2 && table->item(0, 0)->text() == "1"
+          && table->item(0, 1)->text() == "Петрова", "Default ID order");
+    auto* field = child<QComboBox>(&window, "sortField");
+    auto* order = child<QComboBox>(&window, "sortOrder");
+    auto* sort = child<QPushButton>(&window, "sort");
+    order->setCurrentIndex(1);
+    sort->click();
+    check(table->item(0, 0)->text() == "2", "Descending ID sort");
+    field->setCurrentIndex(1);
+    order->setCurrentIndex(0);
+    sort->click();
+    check(table->item(0, 1)->text() == "Белов", "Ascending surname sort");
     auto* header = table->horizontalHeader();
-    QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(24, 12));
-    check(table->item(0, 0)->text() == "Петрова", "Header click");
+    QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(header->sectionViewportPosition(1) + 12, header->height() / 2));
+    check(table->item(0, 1)->text() == "Петрова" && order->currentIndex() == 1, "Header click");
     check(table->currentRow() == 1, "Selection follows ID");
-    child<QPushButton>(&window, "filters")->click();
-    auto* type = child<QComboBox>(&window);
+    auto* type = child<QComboBox>(&window, "phoneType");
     type->setCurrentIndex(2);
-    check(table->rowCount() == 1 && table->item(0, 0)->text() == "Петрова", "Filter home phones");
+    check(table->rowCount() == 1 && table->item(0, 1)->text() == "Петрова", "Filter home phones");
     type->setCurrentIndex(0);
     check(table->rowCount() == 2, "Clear phone type");
     child<QLineEdit>(&window, "filter0")->setText("АЛЁН");
     child<QLineEdit>(&window, "filter3")->setText("петербург");
-    child<QLineEdit>(&window, "search")->setText("88121234567");
-    check(table->rowCount() == 1 && table->item(0, 0)->text() == "Петрова", "Combined filters");
+    child<QLineEdit>(&window, "filter6")->setText("88121234567");
+    child<QLineEdit>(&window, "search")->setText("alena@");
+    check(table->rowCount() == 1 && table->item(0, 1)->text() == "Петрова", "Combined filters");
     child<QLineEdit>(&window, "filter3")->setText("Москва");
-    check(table->rowCount() == 0, "No matching contact");
+    check(table->rowCount() == 0 && table->isVisible(), "No matching contact");
     child<QPushButton>(&window, "reset")->click();
     check(table->rowCount() == 2, "Reset filters");
     table->selectRow(0);
@@ -118,7 +131,7 @@ int main(int argc, char** argv) {
         child<QPushButton>(form, "primary")->click();
     });
     QTest::keyClick(window.windowHandle(), Qt::Key_Return);
-    check(table->item(0, 0)->text() == "Смирнова" && !table->item(0, 3)->text().contains("123-45"),
+    check(table->item(0, 1)->text() == "Смирнова" && !table->item(0, 6)->text().contains("123-45"),
           "Edit selected contact");
     window.activateWindow();
     QApplication::processEvents();

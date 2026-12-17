@@ -1030,17 +1030,16 @@ void DatabaseStorage::save(const PhoneBookData& data) const {
     ++revision_;
 }
 
-#include <QApplication>
 #include <QComboBox>
+#include <QFormLayout>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
-#include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QScrollBar>
 #include <QShortcut>
 #include <QTableWidget>
 #include <QTimer>
@@ -1048,67 +1047,15 @@ void DatabaseStorage::save(const PhoneBookData& data) const {
 
 namespace {
 
+// Перед полями контакта в таблице находится столбец ID.
 constexpr ContactField columns[] = {
     ContactField::LastName, ContactField::FirstName, ContactField::Patronymic,
-    ContactField::Phone, ContactField::Email, ContactField::Address, ContactField::BirthDate
+    ContactField::BirthDate, ContactField::Email, ContactField::Phone, ContactField::Address
 };
-
-const char* windowStyle = R"(
-    QWidget { color: #182e41; font: 10pt "Segoe UI"; }
-    QMainWindow, QDialog, QWidget#page { background: #f3f6fa; }
-    QLabel#title { font-size: 20pt; font-weight: 700; }
-    QLabel#subtitle { font-size: 12pt; font-weight: 600; }
-    QLabel#muted { color: #586f82; }
-    QLabel#error { color: #ad283e; font-weight: 600; }
-    QLineEdit, QComboBox, QPushButton {
-        background: white; border: 1px solid #cad6e0; border-radius: 7px;
-        padding: 6px 10px; min-height: 21px;
-    }
-    QLineEdit:focus, QComboBox:focus, QPushButton:focus { border-color: #147775; }
-    QComboBox QAbstractItemView { background: white; selection-background-color: #d5f0ea; selection-color: #143a37; }
-    QPushButton { font-weight: 600; padding: 6px 14px; }
-    QPushButton:hover { background: #eaf1f7; }
-    QPushButton:checked { color: #08635e; background: #d9f2ed; border-color: #8acbc1; }
-    QPushButton#primary { background: #096c67; color: white; border-color: #096c67; }
-    QPushButton#primary:hover { background: #065953; }
-    QPushButton#danger { color: #b02e43; }
-    QPushButton#danger:hover { background: #fff0f2; }
-    QPushButton:disabled, QPushButton#danger:disabled { color: #8494a2; background: #edf1f6; }
-    QTableWidget, QLabel#empty {
-        background: white; alternate-background-color: #f8fafc;
-        border: 1px solid #d8e1e9; border-radius: 9px;
-        selection-background-color: #d5f0ea; selection-color: #123d39;
-    }
-    QTableWidget::item { padding: 6px; border: none; }
-    QHeaderView::section { background: #e6edf4; color: #385069; border: none;
-        border-right: 1px solid #d6dfe9; font-weight: 600; padding: 10px 6px; }
-    QScrollArea, QWidget#numbers { background: transparent; border: none; }
-    QToolTip { background: #183349; color: white; border: 0; padding: 5px; }
-)";
-
-QPixmap addressBookIcon() {
-    QPixmap icon(88, 88);
-    icon.setDevicePixelRatio(2);
-    icon.fill(Qt::transparent);
-    QPainter painter(&icon);
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor("#096c67"));
-    painter.drawRoundedRect(QRectF(4, 1, 38, 42), 9, 9);
-    painter.setBrush(Qt::white);
-    painter.drawEllipse(QPointF(24, 16), 5, 5);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(Qt::white, 3, Qt::SolidLine, Qt::RoundCap));
-    painter.drawArc(QRectF(15, 25, 18, 13), 0, 180 * 16);
-    painter.setPen(QPen(QColor("#60c8b2"), 3, Qt::SolidLine, Qt::RoundCap));
-    for (int y : {12, 22, 32}) painter.drawLine(2, y, 8, y);
-    return icon;
-}
 
 QPushButton* button(const QString& text, const char* name = "") {
     auto* result = new QPushButton(text);
     result->setObjectName(name);
-    result->setCursor(Qt::PointingHandCursor);
     result->setAutoDefault(false);
     return result;
 }
@@ -1121,7 +1068,7 @@ QString cellText(const Contact& contact, ContactField field) {
     QStringList numbers;
     for (const auto& phone : contact.getPhones()) {
         const auto type = static_cast<int>(phone.getType());
-        numbers << QString::fromStdString(phone.getNumber()) + "  ·  " + phoneTypes[type];
+        numbers << QString::fromUtf8(phoneTypes[type]) + ": " + QString::fromStdString(phone.getNumber());
     }
     return numbers.join('\n');
 }
@@ -1130,51 +1077,38 @@ QString cellText(const Contact& contact, ContactField field) {
 
 ContactDialog::ContactDialog(const Contact* existing, QWidget* parent) : QDialog(parent) {
     setWindowTitle(existing ? "Изменить контакт" : "Новый контакт");
-    setMinimumSize(510, 500);
-    resize(570, 590);
+    resize(440, 360);
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(24, 20, 24, 22);
-    layout->setSpacing(12);
-    auto* title = new QLabel(windowTitle());
-    title->setObjectName("title");
-    layout->addWidget(title);
-
-    auto* form = new QGridLayout;
-    form->setVerticalSpacing(6);
-    form->setHorizontalSpacing(14);
+    auto* form = new QFormLayout;
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     for (int i = 0; i < 6; ++i) {
-        const int row = (i / 2) * 2;
         QString label = fieldNames[i];
         if (i == 0 || i == 1 || i == 5) label += " *";
-        form->addWidget(new QLabel(label), row, i % 2);
         fields_[i] = new QLineEdit;
         fields_[i]->setObjectName("field" + QString::number(i));
         fields_[i]->setAccessibleName(fieldNames[i]);
         if (existing) fields_[i]->setText(cellText(*existing, static_cast<ContactField>(i)));
-        form->addWidget(fields_[i], row + 1, i % 2);
+        form->addRow(label + ":", fields_[i]);
     }
     fields_[4]->setPlaceholderText("ДД.ММ.ГГГГ");
     fields_[5]->setPlaceholderText("name@example.ru");
     layout->addLayout(form);
 
-    auto* phones = new QHBoxLayout;
-    auto* label = new QLabel("Телефоны *");
-    label->setObjectName("subtitle");
-    phones->addWidget(label);
-    phones->addStretch();
-    auto* addNumber = button("+  Ещё номер", "addPhone");
-    phones->addWidget(addNumber);
-    layout->addLayout(phones);
+    auto* group = new QGroupBox("Телефоны *");
+    auto* phones = new QVBoxLayout(group);
     auto* scroll = new QScrollArea;
+    scroll->setFrameShape(QFrame::NoFrame);
     scroll->setWidgetResizable(true);
-    scroll->setMinimumHeight(56);
+    scroll->setMinimumHeight(2 * fields_[0]->sizeHint().height() + phones->spacing());
     auto* numbers = new QWidget;
-    numbers->setObjectName("numbers");
     phoneRows_ = new QVBoxLayout(numbers);
-    phoneRows_->setContentsMargins(0, 0, 6, 0);
+    phoneRows_->setContentsMargins(0, 0, 0, 0);
     phoneRows_->setAlignment(Qt::AlignTop);
     scroll->setWidget(numbers);
-    layout->addWidget(scroll, 1);
+    phones->addWidget(scroll, 1);
+    auto* addNumber = button("Добавить номер", "addPhone");
+    phones->addWidget(addNumber, 0, Qt::AlignLeft);
+    layout->addWidget(group, 1);
     if (existing) {
         for (const auto& phone : existing->getPhones()) addPhoneRow(&phone);
     } else {
@@ -1194,7 +1128,6 @@ ContactDialog::ContactDialog(const Contact* existing, QWidget* parent) : QDialog
     layout->addWidget(error_);
     auto* actions = new QHBoxLayout;
     auto* note = new QLabel("* Обязательные поля");
-    note->setObjectName("muted");
     actions->addWidget(note);
     actions->addStretch();
     auto* cancel = button("Отмена", "cancel");
@@ -1222,7 +1155,7 @@ void ContactDialog::addPhoneRow(const PhoneNumber* phone) {
         type->setCurrentIndex(static_cast<int>(phone->getType()));
         number->setText(QString::fromStdString(phone->getNumber()));
     }
-    auto* remove = button("×", "danger");
+    auto* remove = button("Удалить", "danger");
     remove->setToolTip("Удалить номер");
     remove->setAccessibleName("Удалить номер");
     layout->addWidget(type);
@@ -1280,106 +1213,124 @@ const Contact& ContactDialog::contact() const {
 MainWindow::MainWindow(const IContactStorage& storage, const QString& source) : storage_(storage) {
     book_.load(storage_);
     setWindowTitle("Телефонный справочник");
-    const auto icon = addressBookIcon();
-    setWindowIcon(QIcon(icon));
-    resize(1180, 680);
-    setMinimumSize(800, 460);
-    setStyleSheet(windowStyle);
+    resize(1060, 570);
     auto* page = new QWidget;
-    page->setObjectName("page");
     setCentralWidget(page);
     auto* layout = new QVBoxLayout(page);
-    layout->setContentsMargins(26, 22, 26, 18);
-    layout->setSpacing(16);
-    auto* top = new QHBoxLayout;
-    auto* logo = new QLabel;
-    logo->setPixmap(icon);
-    top->addWidget(logo);
-    top->addSpacing(6);
-    auto* title = new QLabel("Контакты");
-    title->setObjectName("title");
-    top->addWidget(title);
-    top->addStretch();
-    auto* add = button("+  Добавить контакт", "primary");
-    add->setShortcut(QKeySequence::New);
-    add->setToolTip("Новый контакт (Ctrl+N)");
-    top->addWidget(add);
-    layout->addLayout(top);
 
-    auto* tools = new QHBoxLayout;
+    auto* group = new QGroupBox("Поиск по нескольким полям");
+    auto* grid = new QGridLayout(group);
+    auto addFilter = [&](ContactField field, int row, int col) {
+        const int i = static_cast<int>(field);
+        auto* input = new QLineEdit;
+        filters_[i] = input;
+        input->setObjectName("filter" + QString::number(i));
+        input->setPlaceholderText(fieldNames[i]);
+        input->setAccessibleName(fieldNames[i]);
+        auto* label = new QLabel(QString(fieldNames[i]) + ":");
+        label->setBuddy(input);
+        grid->addWidget(label, row, col);
+        grid->addWidget(input, row, col + 1);
+        connect(input, &QLineEdit::textChanged, this, &MainWindow::refresh);
+    };
+    addFilter(ContactField::LastName, 0, 0);
+    addFilter(ContactField::FirstName, 0, 2);
+    addFilter(ContactField::Patronymic, 0, 4);
+
+    phoneType_ = new QComboBox;
+    phoneType_->setObjectName("phoneType");
+    phoneType_->setToolTip("Тип телефона для поиска и сортировки");
+    phoneType_->addItems({"Телефон", "Рабочий", "Домашний", "Служебный"});
+    grid->addWidget(phoneType_, 0, 6);
+    filters_[6] = new QLineEdit;
+    filters_[6]->setObjectName("filter6");
+    filters_[6]->setPlaceholderText("Номер");
+    filters_[6]->setAccessibleName("Номер телефона");
+    grid->addWidget(filters_[6], 0, 7);
+    connect(filters_[6], &QLineEdit::textChanged, this, &MainWindow::refresh);
+    connect(phoneType_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::refresh);
+
+    addFilter(ContactField::Email, 1, 0);
+    addFilter(ContactField::Address, 1, 2);
     search_ = new QLineEdit;
     search_->setObjectName("search");
-    search_->setPlaceholderText("Поиск по имени, телефону, почте или адресу");
-    search_->setClearButtonEnabled(true);
-    tools->addWidget(search_, 1);
-    filterButton_ = button("Фильтры", "filters");
-    filterButton_->setCheckable(true);
-    tools->addWidget(filterButton_);
+    search_->setPlaceholderText("Все поля");
+    grid->addWidget(new QLabel("Поиск:"), 1, 4);
+    grid->addWidget(search_, 1, 5);
+    connect(search_, &QLineEdit::textChanged, this, &MainWindow::refresh);
+    addFilter(ContactField::BirthDate, 1, 6);
+    filters_[4]->setPlaceholderText("ДД.ММ.ГГГГ");
     auto* reset = button("Сбросить", "reset");
-    tools->addWidget(reset);
-    tools->addSpacing(12);
-    editButton_ = button("Изменить", "edit");
+    grid->addWidget(reset, 0, 8, 2, 1);
+    connect(reset, &QPushButton::clicked, this, &MainWindow::clearSearch);
+    layout->addWidget(group);
+
+    auto* tools = new QHBoxLayout;
+    auto* add = button("Добавить контакт", "primary");
+    add->setShortcut(QKeySequence::New);
+    editButton_ = button("Редактировать", "edit");
     deleteButton_ = button("Удалить", "danger");
+    tools->addWidget(add);
     tools->addWidget(editButton_);
     tools->addWidget(deleteButton_);
+    tools->addStretch();
+
+    QStringList titles = {"ID", "Фамилия", "Имя", "Отчество", "Дата рождения",
+                          "Email", "Телефоны", "Адрес"};
+    auto* sortField = new QComboBox;
+    sortField->setObjectName("sortField");
+    sortField->addItems(titles);
+    auto* sortOrder = new QComboBox;
+    sortOrder->setObjectName("sortOrder");
+    sortOrder->addItems({"По возрастанию", "По убыванию"});
+    auto* sort = button("Сортировать", "sort");
+    tools->addWidget(new QLabel("Сортировка:"));
+    tools->addWidget(sortField);
+    tools->addWidget(sortOrder);
+    tools->addWidget(sort);
     layout->addLayout(tools);
 
-    auto* panel = new QWidget;
-    auto* grid = new QGridLayout(panel);
-    grid->setContentsMargins(0, 0, 0, 0);
-    for (int i = 0; i < 7; ++i) {
-        filters_[i] = new QLineEdit;
-        filters_[i]->setObjectName("filter" + QString::number(i));
-        filters_[i]->setPlaceholderText(fieldNames[i]);
-        filters_[i]->setClearButtonEnabled(true);
-        grid->addWidget(filters_[i], i / 4, i % 4);
-        connect(filters_[i], &QLineEdit::textChanged, this, &MainWindow::refresh);
-    }
-    phoneType_ = new QComboBox;
-    phoneType_->addItems({"Все типы телефонов", "Рабочий", "Домашний", "Служебный"});
-    grid->addWidget(phoneType_, 1, 3);
-    panel->hide();
-    layout->addWidget(panel);
-    connect(filterButton_, &QPushButton::toggled, panel, &QWidget::setVisible);
-    connect(phoneType_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::refresh);
-    connect(search_, &QLineEdit::textChanged, this, &MainWindow::refresh);
-    connect(reset, &QPushButton::clicked, this, &MainWindow::clearSearch);
-
-    table_ = new QTableWidget(0, std::size(columns));
+    table_ = new QTableWidget(0, titles.size());
+    table_->setHorizontalHeaderLabels(titles);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table_->setShowGrid(false);
     table_->setAlternatingRowColors(true);
-    table_->setWordWrap(false);
+    table_->setWordWrap(true);
     table_->verticalHeader()->hide();
-    table_->setHorizontalHeaderLabels({"Фамилия", "Имя", "Отчество", "Телефоны", "Email", "Адрес", "Дата рождения"});
-    const int widths[] = {127, 112, 130, 246, 175, 160, 150};
-    for (int i = 0; i < table_->columnCount(); ++i) table_->setColumnWidth(i, widths[i]);
+    table_->verticalHeader()->setMinimumSectionSize(36);
+    table_->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     auto* header = table_->horizontalHeader();
-    header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    header->setMinimumSectionSize(80);
+    header->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    table_->setColumnWidth(1, 90);
+    table_->setColumnWidth(2, 80);
+    table_->setColumnWidth(3, 100);
+    table_->setColumnWidth(5, 148);
+    table_->setColumnWidth(6, 180);
+    header->setStretchLastSection(true);
     header->setSectionsClickable(true);
     header->setSortIndicator(0, Qt::AscendingOrder);
     header->setSortIndicatorShown(true);
-    header->setStretchLastSection(true);
     layout->addWidget(table_, 1);
-    empty_ = new QLabel;
-    empty_->setObjectName("empty");
-    empty_->setAlignment(Qt::AlignCenter);
-    layout->addWidget(empty_, 1);
 
     auto* bottom = new QHBoxLayout;
+    const QString storageName = source == "contacts.txt" ? "Файл (contacts.txt)" : source;
+    bottom->addWidget(new QLabel("Хранилище: " + storageName + "   | "));
     count_ = new QLabel;
-    count_->setObjectName("muted");
     bottom->addWidget(count_);
     bottom->addStretch();
-    auto* location = new QLabel("Хранилище · " + source);
-    location->setObjectName("muted");
-    bottom->addWidget(location);
     layout->addLayout(bottom);
 
-    connect(header, &QHeaderView::sortIndicatorChanged, this, &MainWindow::refresh);
+    connect(sort, &QPushButton::clicked, this, [=] {
+        const auto order = sortOrder->currentIndex() == 0 ? Qt::AscendingOrder : Qt::DescendingOrder;
+        header->setSortIndicator(sortField->currentIndex(), order);
+    });
+    connect(header, &QHeaderView::sortIndicatorChanged, this, [this, sortField, sortOrder](int column, Qt::SortOrder order) {
+        sortField->setCurrentIndex(column);
+        sortOrder->setCurrentIndex(order == Qt::AscendingOrder ? 0 : 1);
+        refresh();
+    });
     connect(table_, &QTableWidget::itemSelectionChanged, this, [this] {
         const bool selected = selectedId().has_value();
         editButton_->setEnabled(selected);
@@ -1426,8 +1377,6 @@ void MainWindow::refresh() {
         }
     }
     const bool typeOnly = type != ContactField::Phone && filters_[6]->text().trimmed().isEmpty();
-    const auto active = filters.size() + (typeOnly ? 1 : 0);
-    filterButton_->setText(active ? QString("Фильтры (%1)").arg(active) : "Фильтры");
     auto ids = book_.search(filters);
     const auto query = search_->text().trimmed().toStdString();
     const auto word = textKey(query);
@@ -1444,23 +1393,31 @@ void MainWindow::refresh() {
     }), ids.end());
 
     const auto* header = table_->horizontalHeader();
-    const auto sort = columns[header->sortIndicatorSection()];
-    book_.sortContacts(ids, sort == ContactField::Phone ? type : sort,
-                       header->sortIndicatorOrder() == Qt::AscendingOrder);
+    const int sortColumn = header->sortIndicatorSection();
+    const bool ascending = header->sortIndicatorOrder() == Qt::AscendingOrder;
+    if (sortColumn == 0) {
+        // search() возвращает идентификаторы по возрастанию.
+        if (!ascending) std::reverse(ids.begin(), ids.end());
+    } else {
+        const auto field = columns[sortColumn - 1];
+        book_.sortContacts(ids, field == ContactField::Phone ? type : field, ascending);
+    }
     table_->setUpdatesEnabled(false);
     table_->clearSelection();
     table_->setRowCount(static_cast<int>(ids.size()));
     int row = 0;
     for (auto id : ids) {
         const auto& contact = book_.getContact(id);
-        for (int column = 0; column < table_->columnCount(); ++column) {
-            const auto text = cellText(contact, columns[column]);
-            auto* item = new QTableWidgetItem(text.isEmpty() ? "—" : text);
+        auto* idItem = new QTableWidgetItem(QString::number(id));
+        idItem->setData(Qt::UserRole, static_cast<qulonglong>(id));
+        idItem->setTextAlignment(Qt::AlignCenter);
+        table_->setItem(row, 0, idItem);
+        for (int column = 1; column < table_->columnCount(); ++column) {
+            const auto text = cellText(contact, columns[column - 1]);
+            auto* item = new QTableWidgetItem(text);
             item->setToolTip(text.toHtmlEscaped().replace("\n", "<br>"));
-            if (column == 0) item->setData(Qt::UserRole, static_cast<qulonglong>(id));
             table_->setItem(row, column, item);
         }
-        table_->setRowHeight(row, 20 + table_->fontMetrics().lineSpacing() * contact.getPhones().size());
         if (selected == id) table_->selectRow(row);
         ++row;
     }
@@ -1468,12 +1425,7 @@ void MainWindow::refresh() {
     const bool hasSelection = selectedId().has_value();
     editButton_->setEnabled(hasSelection);
     deleteButton_->setEnabled(hasSelection);
-    table_->setVisible(!ids.empty());
-    empty_->setVisible(ids.empty());
-    const auto total = book_.search().size();
-    empty_->setText(total ? "<h2>Совпадений нет</h2>Измените запрос или сбросьте фильтры."
-                          : "<h2>Пока нет контактов</h2>Нажмите «Добавить контакт» или Ctrl+N.");
-    count_->setText(QString("Показано %1 из %2").arg(ids.size()).arg(total));
+    count_->setText(QString("Показано записей: %1 из %2").arg(ids.size()).arg(book_.search().size()));
 }
 
 void MainWindow::openEditor(std::optional<PhoneBook::Id> id) {
@@ -1515,11 +1467,8 @@ void MainWindow::removeSelected() {
     confirm.setWindowTitle("Удаление контакта");
     confirm.setMinimumWidth(380);
     auto* layout = new QVBoxLayout(&confirm);
-    layout->setContentsMargins(22, 20, 22, 20);
-    layout->setSpacing(12);
     auto* question = new QLabel("Удалить контакт «" + name + "»?");
     question->setWordWrap(true);
-    question->setObjectName("subtitle");
     layout->addWidget(question);
     layout->addWidget(new QLabel(QString::fromStdString(contact.getEmail())));
     auto* actions = new QHBoxLayout;

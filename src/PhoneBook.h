@@ -195,11 +195,9 @@ private:
     QLineEdit* search_;
     std::array<QLineEdit*, 7> filters_{};
     QComboBox* phoneType_;
-    QPushButton* filterButton_;
     QPushButton* editButton_;
     QPushButton* deleteButton_;
     QLabel* count_;
-    QLabel* empty_;
 
     void refresh();
     void clearSearch();
