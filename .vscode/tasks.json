@@ -43,7 +43,8 @@
             "command": "cmake",
             "args": [
                 "-S", ".", "-B", "build-qt", "-G", "Ninja",
-                "-DCMAKE_CXX_COMPILER=g++", "-DCMAKE_CXX_FLAGS=-pipe", "-DPHONEBOOK_WITH_QT=ON"
+                "-DCMAKE_CXX_COMPILER=g++", "-DCMAKE_CXX_FLAGS=-pipe",
+                "-DPHONEBOOK_WITH_QT=ON", "-DPHONEBOOK_QT_MAJOR=5"
             ],
             "problemMatcher": []
         },

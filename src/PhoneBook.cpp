@@ -851,6 +851,7 @@ void ConsoleUI::removeContact(PhoneBook::Id id) {
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QUuid>
+#include <QVariant>
 
 namespace {
 
@@ -1340,7 +1341,7 @@ MainWindow::MainWindow(const IContactStorage& storage, const QString& source) : 
     panel->hide();
     layout->addWidget(panel);
     connect(filterButton_, &QPushButton::toggled, panel, &QWidget::setVisible);
-    connect(phoneType_, &QComboBox::currentIndexChanged, this, &MainWindow::refresh);
+    connect(phoneType_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::refresh);
     connect(search_, &QLineEdit::textChanged, this, &MainWindow::refresh);
     connect(reset, &QPushButton::clicked, this, &MainWindow::clearSearch);
 
@@ -1391,8 +1392,14 @@ MainWindow::MainWindow(const IContactStorage& storage, const QString& source) : 
     connect(editButton_, &QPushButton::clicked, this, edit);
     connect(table_, &QTableWidget::cellDoubleClicked, this, edit);
     connect(deleteButton_, &QPushButton::clicked, this, &MainWindow::removeSelected);
-    new QShortcut(QKeySequence::Find, this, [this] { search_->setFocus(); search_->selectAll(); });
-    new QShortcut(QKeySequence(Qt::Key_Return), table_, edit, Qt::WidgetShortcut);
+    auto* findShortcut = new QShortcut(QKeySequence::Find, this);
+    connect(findShortcut, &QShortcut::activated, this, [this] {
+        search_->setFocus();
+        search_->selectAll();
+    });
+    auto* editShortcut = new QShortcut(QKeySequence(Qt::Key_Return), table_);
+    editShortcut->setContext(Qt::WidgetShortcut);
+    connect(editShortcut, &QShortcut::activated, this, edit);
     refresh();
 }
 
@@ -1504,13 +1511,28 @@ void MainWindow::removeSelected() {
     if (!id) return;
     const auto& contact = book_.getContact(*id);
     const auto name = QString::fromStdString(contact.getLastName() + " " + contact.getFirstName());
-    QMessageBox confirm(QMessageBox::Question, "Удаление контакта",
-                        "Удалить контакт «" + name + "»?", QMessageBox::NoButton, this);
-    confirm.setInformativeText(QString::fromStdString(contact.getEmail()));
-    auto* remove = confirm.addButton("Удалить", QMessageBox::DestructiveRole);
-    confirm.setDefaultButton(confirm.addButton("Отмена", QMessageBox::RejectRole));
-    confirm.exec();
-    if (confirm.clickedButton() != remove) return;
+    QDialog confirm(this);
+    confirm.setWindowTitle("Удаление контакта");
+    confirm.setMinimumWidth(380);
+    auto* layout = new QVBoxLayout(&confirm);
+    layout->setContentsMargins(22, 20, 22, 20);
+    layout->setSpacing(12);
+    auto* question = new QLabel("Удалить контакт «" + name + "»?");
+    question->setWordWrap(true);
+    question->setObjectName("subtitle");
+    layout->addWidget(question);
+    layout->addWidget(new QLabel(QString::fromStdString(contact.getEmail())));
+    auto* actions = new QHBoxLayout;
+    auto* cancel = button("Отмена", "cancel");
+    auto* remove = button("Удалить", "confirmDelete");
+    cancel->setDefault(true);
+    actions->addStretch();
+    actions->addWidget(cancel);
+    actions->addWidget(remove);
+    layout->addLayout(actions);
+    connect(cancel, &QPushButton::clicked, &confirm, &QDialog::reject);
+    connect(remove, &QPushButton::clicked, &confirm, &QDialog::accept);
+    if (confirm.exec() != QDialog::Accepted) return;
     try {
         PhoneBook updated = book_;
         updated.removeContact(*id);

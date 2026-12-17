@@ -5,13 +5,13 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
 #include <iostream>
+#include <memory>
 
 void check(bool ok, const char* message) {
     if (!ok) {
@@ -91,6 +91,11 @@ int main(int argc, char** argv) {
     check(table->item(0, 0)->text() == "Петрова", "Header click");
     check(table->currentRow() == 1, "Selection follows ID");
     child<QPushButton>(&window, "filters")->click();
+    auto* type = child<QComboBox>(&window);
+    type->setCurrentIndex(2);
+    check(table->rowCount() == 1 && table->item(0, 0)->text() == "Петрова", "Filter home phones");
+    type->setCurrentIndex(0);
+    check(table->rowCount() == 2, "Clear phone type");
     child<QLineEdit>(&window, "filter0")->setText("АЛЁН");
     child<QLineEdit>(&window, "filter3")->setText("петербург");
     child<QLineEdit>(&window, "search")->setText("88121234567");
@@ -100,7 +105,10 @@ int main(int argc, char** argv) {
     child<QPushButton>(&window, "reset")->click();
     check(table->rowCount() == 2, "Reset filters");
     table->selectRow(0);
+    window.activateWindow();
+    table->setFocus();
     QApplication::processEvents();
+    check(table->hasFocus(), "Table focus");
     preview(&window, "table");
     QTimer::singleShot(0, [] {
         auto* form = QApplication::activeModalWidget();
@@ -109,21 +117,18 @@ int main(int argc, char** argv) {
         child<QPushButton>(form, "danger")->click();
         child<QPushButton>(form, "primary")->click();
     });
-    edit->click();
+    QTest::keyClick(window.windowHandle(), Qt::Key_Return);
     check(table->item(0, 0)->text() == "Смирнова" && !table->item(0, 3)->text().contains("123-45"),
           "Edit selected contact");
+    window.activateWindow();
+    QApplication::processEvents();
+    QTest::keyClick(window.windowHandle(), Qt::Key_F, Qt::ControlModifier);
+    check(child<QLineEdit>(&window, "search")->hasFocus(), "Search shortcut");
     QTimer::singleShot(0, [] { QApplication::activeModalWidget()->close(); });
     remove->click();
     check(table->rowCount() == 2, "Delete cancellation");
     QTimer::singleShot(0, [] {
-        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-        check(box != nullptr, "Missing delete confirmation");
-        for (auto* b : box->buttons()) {
-            if (box->buttonRole(b) == QMessageBox::DestructiveRole) {
-                b->click();
-                return;
-            }
-        }
+        child<QPushButton>(QApplication::activeModalWidget(), "confirmDelete")->click();
     });
     remove->click();
     PhoneBook reopened;
