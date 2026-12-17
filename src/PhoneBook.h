@@ -141,3 +141,71 @@ private:
     PhoneBook::Id selectContact() const;
     void saveChanges(PhoneBook& updated);
 };
+
+#ifdef PHONEBOOK_WITH_QT
+
+#include <QDialog>
+#include <QMainWindow>
+#include <array>
+
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QTableWidget;
+class QVBoxLayout;
+
+class DatabaseStorage final : public IContactStorage {
+public:
+    DatabaseStorage();
+    ~DatabaseStorage() override;
+    DatabaseStorage(const DatabaseStorage&) = delete;
+    DatabaseStorage& operator=(const DatabaseStorage&) = delete;
+    void save(const PhoneBookData& data) const override;
+    std::optional<PhoneBookData> load() const override;
+
+private:
+    QString connection_;
+    mutable qint64 revision_ = -1;
+};
+
+class ContactDialog final : public QDialog {
+public:
+    ContactDialog(const Contact* existing, QWidget* parent);
+    const Contact& contact() const;
+
+private:
+    std::array<QLineEdit*, 6> fields_{};
+    QVBoxLayout* phoneRows_;
+    QLabel* error_;
+    std::optional<Contact> contact_;
+
+    void addPhoneRow(const PhoneNumber* phone = nullptr);
+    void validateForm();
+};
+
+class MainWindow final : public QMainWindow {
+public:
+    MainWindow(const IContactStorage& storage, const QString& source);
+
+private:
+    const IContactStorage& storage_;
+    PhoneBook book_;
+    QTableWidget* table_;
+    QLineEdit* search_;
+    std::array<QLineEdit*, 7> filters_{};
+    QComboBox* phoneType_;
+    QPushButton* filterButton_;
+    QPushButton* editButton_;
+    QPushButton* deleteButton_;
+    QLabel* count_;
+    QLabel* empty_;
+
+    void refresh();
+    void clearSearch();
+    std::optional<PhoneBook::Id> selectedId() const;
+    void openEditor(std::optional<PhoneBook::Id> id);
+    void removeSelected();
+};
+
+#endif

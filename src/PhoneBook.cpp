@@ -843,3 +843,683 @@ void ConsoleUI::removeContact(PhoneBook::Id id) {
         std::cout << "Контакт удалён.\n";
     }
 }
+
+#ifdef PHONEBOOK_WITH_QT
+
+#include <QDate>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QUuid>
+
+namespace {
+
+void checkSql(bool ok, const QSqlError& error) {
+    if (!ok) {
+        throw std::runtime_error(("PostgreSQL: " + error.text()).toStdString());
+    }
+}
+
+void executeSql(QSqlQuery& query, const QString& sql = {}) {
+    const bool ok = sql.isEmpty() ? query.exec() : query.exec(sql);
+    checkSql(ok, query.lastError());
+}
+
+template<typename Action>
+void inTransaction(QSqlDatabase& db, Action action) {
+    if (!db.transaction()) {
+        throw std::runtime_error(db.lastError().text().toStdString());
+    }
+    try {
+        action();
+        if (!db.commit()) {
+            throw std::runtime_error(db.lastError().text().toStdString());
+        }
+    } catch (...) {
+        db.rollback();
+        throw;
+    }
+}
+
+void createTables(QSqlDatabase& db) {
+    QSqlQuery query(db);
+    executeSql(query, "CREATE SCHEMA IF NOT EXISTS phonebook");
+    executeSql(query, R"(
+        CREATE TABLE IF NOT EXISTS phonebook.state (
+            id smallint PRIMARY KEY CHECK (id = 1),
+            next_id bigint NOT NULL CHECK (next_id > 0),
+            revision bigint NOT NULL DEFAULT 0
+        ))");
+    executeSql(query, "INSERT INTO phonebook.state (id, next_id) VALUES (1, 1) ON CONFLICT DO NOTHING");
+    executeSql(query, R"(
+        CREATE TABLE IF NOT EXISTS phonebook.contacts (
+            id bigint PRIMARY KEY CHECK (id > 0),
+            first_name text NOT NULL, last_name text NOT NULL, patronymic text NOT NULL,
+            address text NOT NULL, birth_date date, email text NOT NULL
+        ))");
+    executeSql(query, R"(
+        CREATE TABLE IF NOT EXISTS phonebook.phones (
+            contact_id bigint REFERENCES phonebook.contacts(id) ON DELETE CASCADE,
+            position integer CHECK (position >= 0),
+            kind smallint NOT NULL CHECK (kind BETWEEN 0 AND 2),
+            number text NOT NULL,
+            PRIMARY KEY (contact_id, position)
+        ))");
+}
+
+} // namespace
+
+DatabaseStorage::DatabaseStorage() : connection_(QUuid::createUuid().toString()) {
+    try {
+        auto db = QSqlDatabase::addDatabase("QPSQL", connection_);
+        if (!db.isValid()) {
+            throw std::runtime_error("Драйвер QPSQL недоступен. Проверьте наличие libpq.dll и плагина Qt.");
+        }
+        db.setHostName(qEnvironmentVariable("PGHOST", "127.0.0.1"));
+        db.setPort(qEnvironmentVariable("PGPORT", "5432").toInt());
+        db.setDatabaseName(qEnvironmentVariable("PGDATABASE", "phonebook"));
+        db.setConnectOptions("connect_timeout=5");
+        const bool opened = db.open(qEnvironmentVariable("PGUSER", "postgres"), qEnvironmentVariable("PGPASSWORD"));
+        checkSql(opened, db.lastError());
+        inTransaction(db, [&] { createTables(db); });
+    } catch (...) {
+        QSqlDatabase::removeDatabase(connection_);
+        throw;
+    }
+}
+
+DatabaseStorage::~DatabaseStorage() {
+    QSqlDatabase::removeDatabase(connection_);
+}
+
+std::optional<PhoneBookData> DatabaseStorage::load() const {
+    auto db = QSqlDatabase::database(connection_);
+    PhoneBookData data;
+    qint64 revision = -1;
+    inTransaction(db, [&] {
+        QSqlQuery query(db);
+        executeSql(query, "SELECT next_id, revision FROM phonebook.state WHERE id = 1 FOR SHARE");
+        if (!query.next()) {
+            throw std::runtime_error("Не найден счётчик контактов");
+        }
+        data.nextId = query.value(0).toULongLong();
+        revision = query.value(1).toLongLong();
+        executeSql(query, R"(
+            SELECT c.id, c.first_name, c.last_name, c.patronymic, c.address,
+                   to_char(c.birth_date, 'DD.MM.YYYY'), c.email, p.kind, p.number
+            FROM phonebook.contacts c LEFT JOIN phonebook.phones p ON p.contact_id = c.id
+            ORDER BY c.id, p.position)");
+        while (query.next()) {
+            const PhoneBook::Id id = query.value(0).toULongLong();
+            if (id >= data.nextId || query.isNull(7)) {
+                throw std::runtime_error("Некорректный ID или отсутствует телефон у контакта " + std::to_string(id));
+            }
+            auto text = [&](int column) { return query.value(column).toString().toStdString(); };
+            PhoneNumber phone(static_cast<PhoneType>(query.value(7).toInt()), text(8));
+            auto found = data.contacts.find(id);
+            if (found == data.contacts.end()) {
+                Contact contact(text(1), text(2), text(6), phone);
+                contact.setPatronymic(text(3));
+                contact.setAddress(text(4));
+                contact.setBirthDate(text(5));
+                data.contacts.emplace(id, std::move(contact));
+            } else {
+                found->second.addPhone(phone);
+            }
+        }
+        checkSql(!query.lastError().isValid(), query.lastError());
+    });
+    revision_ = revision;
+    return data;
+}
+
+void DatabaseStorage::save(const PhoneBookData& data) const {
+    auto db = QSqlDatabase::database(connection_);
+    inTransaction(db, [&] {
+        QSqlQuery state(db);
+        state.prepare("UPDATE phonebook.state SET next_id = ?, revision = revision + 1 "
+                      "WHERE id = 1 AND revision = ? RETURNING revision");
+        state.addBindValue(static_cast<qint64>(data.nextId));
+        state.addBindValue(revision_);
+        executeSql(state);
+        if (!state.next()) {
+            throw std::runtime_error("Справочник уже изменён. Откройте его заново перед сохранением.");
+        }
+
+        QSqlQuery ids(db), remove(db), upsert(db), clearPhones(db), addPhone(db);
+        executeSql(ids, "SELECT id FROM phonebook.contacts");
+        remove.prepare("DELETE FROM phonebook.contacts WHERE id = ?");
+        while (ids.next()) {
+            if (data.contacts.count(ids.value(0).toULongLong()) == 0) {
+                remove.bindValue(0, ids.value(0));
+                executeSql(remove);
+            }
+        }
+        upsert.prepare(R"(
+            INSERT INTO phonebook.contacts (id, first_name, last_name, patronymic, address, birth_date, email)
+            VALUES (?, ?, ?, ?, ?, CAST(NULLIF(?, '') AS date), ?)
+            ON CONFLICT (id) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
+                patronymic = excluded.patronymic, address = excluded.address,
+                birth_date = excluded.birth_date, email = excluded.email)");
+        clearPhones.prepare("DELETE FROM phonebook.phones WHERE contact_id = ?");
+        addPhone.prepare("INSERT INTO phonebook.phones (contact_id, position, kind, number) VALUES (?, ?, ?, ?)");
+        for (const auto& [id, c] : data.contacts) {
+            const auto key = static_cast<qint64>(id);
+            const auto date = QDate::fromString(QString::fromStdString(c.getBirthDate()), "dd.MM.yyyy");
+            upsert.bindValue(0, key);
+            upsert.bindValue(1, QString::fromStdString(c.getFirstName()));
+            upsert.bindValue(2, QString::fromStdString(c.getLastName()));
+            upsert.bindValue(3, QString::fromStdString(c.getPatronymic()));
+            upsert.bindValue(4, QString::fromStdString(c.getAddress()));
+            upsert.bindValue(5, date.toString(Qt::ISODate));
+            upsert.bindValue(6, QString::fromStdString(c.getEmail()));
+            executeSql(upsert);
+            clearPhones.bindValue(0, key);
+            executeSql(clearPhones);
+            int position = 0;
+            for (const auto& phone : c.getPhones()) {
+                addPhone.bindValue(0, key);
+                addPhone.bindValue(1, position++);
+                addPhone.bindValue(2, static_cast<int>(phone.getType()));
+                addPhone.bindValue(3, QString::fromStdString(phone.getNumber()));
+                executeSql(addPhone);
+            }
+        }
+    });
+    ++revision_;
+}
+
+#include <QApplication>
+#include <QComboBox>
+#include <QGridLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QShortcut>
+#include <QTableWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr ContactField columns[] = {
+    ContactField::LastName, ContactField::FirstName, ContactField::Patronymic,
+    ContactField::Phone, ContactField::Email, ContactField::Address, ContactField::BirthDate
+};
+
+const char* windowStyle = R"(
+    QWidget { color: #182e41; font: 10pt "Segoe UI"; }
+    QMainWindow, QDialog, QWidget#page { background: #f3f6fa; }
+    QLabel#title { font-size: 20pt; font-weight: 700; }
+    QLabel#subtitle { font-size: 12pt; font-weight: 600; }
+    QLabel#muted { color: #586f82; }
+    QLabel#error { color: #ad283e; font-weight: 600; }
+    QLineEdit, QComboBox, QPushButton {
+        background: white; border: 1px solid #cad6e0; border-radius: 7px;
+        padding: 6px 10px; min-height: 21px;
+    }
+    QLineEdit:focus, QComboBox:focus, QPushButton:focus { border-color: #147775; }
+    QComboBox QAbstractItemView { background: white; selection-background-color: #d5f0ea; selection-color: #143a37; }
+    QPushButton { font-weight: 600; padding: 6px 14px; }
+    QPushButton:hover { background: #eaf1f7; }
+    QPushButton:checked { color: #08635e; background: #d9f2ed; border-color: #8acbc1; }
+    QPushButton#primary { background: #096c67; color: white; border-color: #096c67; }
+    QPushButton#primary:hover { background: #065953; }
+    QPushButton#danger { color: #b02e43; }
+    QPushButton#danger:hover { background: #fff0f2; }
+    QPushButton:disabled, QPushButton#danger:disabled { color: #8494a2; background: #edf1f6; }
+    QTableWidget, QLabel#empty {
+        background: white; alternate-background-color: #f8fafc;
+        border: 1px solid #d8e1e9; border-radius: 9px;
+        selection-background-color: #d5f0ea; selection-color: #123d39;
+    }
+    QTableWidget::item { padding: 6px; border: none; }
+    QHeaderView::section { background: #e6edf4; color: #385069; border: none;
+        border-right: 1px solid #d6dfe9; font-weight: 600; padding: 10px 6px; }
+    QScrollArea, QWidget#numbers { background: transparent; border: none; }
+    QToolTip { background: #183349; color: white; border: 0; padding: 5px; }
+)";
+
+QPixmap addressBookIcon() {
+    QPixmap icon(88, 88);
+    icon.setDevicePixelRatio(2);
+    icon.fill(Qt::transparent);
+    QPainter painter(&icon);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor("#096c67"));
+    painter.drawRoundedRect(QRectF(4, 1, 38, 42), 9, 9);
+    painter.setBrush(Qt::white);
+    painter.drawEllipse(QPointF(24, 16), 5, 5);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(Qt::white, 3, Qt::SolidLine, Qt::RoundCap));
+    painter.drawArc(QRectF(15, 25, 18, 13), 0, 180 * 16);
+    painter.setPen(QPen(QColor("#60c8b2"), 3, Qt::SolidLine, Qt::RoundCap));
+    for (int y : {12, 22, 32}) painter.drawLine(2, y, 8, y);
+    return icon;
+}
+
+QPushButton* button(const QString& text, const char* name = "") {
+    auto* result = new QPushButton(text);
+    result->setObjectName(name);
+    result->setCursor(Qt::PointingHandCursor);
+    result->setAutoDefault(false);
+    return result;
+}
+
+QString cellText(const Contact& contact, ContactField field) {
+    if (field != ContactField::Phone) {
+        const auto value = fieldValues(contact, field).front();
+        return QString::fromUtf8(value.data(), value.size());
+    }
+    QStringList numbers;
+    for (const auto& phone : contact.getPhones()) {
+        const auto type = static_cast<int>(phone.getType());
+        numbers << QString::fromStdString(phone.getNumber()) + "  ·  " + phoneTypes[type];
+    }
+    return numbers.join('\n');
+}
+
+} // namespace
+
+ContactDialog::ContactDialog(const Contact* existing, QWidget* parent) : QDialog(parent) {
+    setWindowTitle(existing ? "Изменить контакт" : "Новый контакт");
+    setMinimumSize(510, 500);
+    resize(570, 590);
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(24, 20, 24, 22);
+    layout->setSpacing(12);
+    auto* title = new QLabel(windowTitle());
+    title->setObjectName("title");
+    layout->addWidget(title);
+
+    auto* form = new QGridLayout;
+    form->setVerticalSpacing(6);
+    form->setHorizontalSpacing(14);
+    for (int i = 0; i < 6; ++i) {
+        const int row = (i / 2) * 2;
+        QString label = fieldNames[i];
+        if (i == 0 || i == 1 || i == 5) label += " *";
+        form->addWidget(new QLabel(label), row, i % 2);
+        fields_[i] = new QLineEdit;
+        fields_[i]->setObjectName("field" + QString::number(i));
+        fields_[i]->setAccessibleName(fieldNames[i]);
+        if (existing) fields_[i]->setText(cellText(*existing, static_cast<ContactField>(i)));
+        form->addWidget(fields_[i], row + 1, i % 2);
+    }
+    fields_[4]->setPlaceholderText("ДД.ММ.ГГГГ");
+    fields_[5]->setPlaceholderText("name@example.ru");
+    layout->addLayout(form);
+
+    auto* phones = new QHBoxLayout;
+    auto* label = new QLabel("Телефоны *");
+    label->setObjectName("subtitle");
+    phones->addWidget(label);
+    phones->addStretch();
+    auto* addNumber = button("+  Ещё номер", "addPhone");
+    phones->addWidget(addNumber);
+    layout->addLayout(phones);
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setMinimumHeight(56);
+    auto* numbers = new QWidget;
+    numbers->setObjectName("numbers");
+    phoneRows_ = new QVBoxLayout(numbers);
+    phoneRows_->setContentsMargins(0, 0, 6, 0);
+    phoneRows_->setAlignment(Qt::AlignTop);
+    scroll->setWidget(numbers);
+    layout->addWidget(scroll, 1);
+    if (existing) {
+        for (const auto& phone : existing->getPhones()) addPhoneRow(&phone);
+    } else {
+        addPhoneRow();
+    }
+    connect(addNumber, &QPushButton::clicked, this, [this, scroll] {
+        addPhoneRow();
+        auto* number = phoneRows_->itemAt(phoneRows_->count() - 1)->widget()->findChild<QLineEdit*>();
+        number->setFocus();
+        QTimer::singleShot(0, number, [scroll, number] { scroll->ensureWidgetVisible(number); });
+    });
+
+    error_ = new QLabel;
+    error_->setObjectName("error");
+    error_->setWordWrap(true);
+    error_->hide();
+    layout->addWidget(error_);
+    auto* actions = new QHBoxLayout;
+    auto* note = new QLabel("* Обязательные поля");
+    note->setObjectName("muted");
+    actions->addWidget(note);
+    actions->addStretch();
+    auto* cancel = button("Отмена", "cancel");
+    auto* save = button("Сохранить", "primary");
+    save->setDefault(true);
+    actions->addWidget(cancel);
+    actions->addWidget(save);
+    layout->addLayout(actions);
+    connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+    connect(save, &QPushButton::clicked, this, &ContactDialog::validateForm);
+}
+
+void ContactDialog::addPhoneRow(const PhoneNumber* phone) {
+    auto* row = new QWidget;
+    auto* layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto* type = new QComboBox;
+    type->addItems({"Рабочий", "Домашний", "Служебный"});
+    type->setAccessibleName("Тип телефона");
+    auto* number = new QLineEdit;
+    number->setPlaceholderText("+7(812)123-45-67");
+    number->setAccessibleName("Номер телефона");
+    number->setObjectName("phoneNumber");
+    if (phone) {
+        type->setCurrentIndex(static_cast<int>(phone->getType()));
+        number->setText(QString::fromStdString(phone->getNumber()));
+    }
+    auto* remove = button("×", "danger");
+    remove->setToolTip("Удалить номер");
+    remove->setAccessibleName("Удалить номер");
+    layout->addWidget(type);
+    layout->addWidget(number, 1);
+    layout->addWidget(remove);
+    phoneRows_->addWidget(row);
+    connect(remove, &QPushButton::clicked, this, [this, row] {
+        if (phoneRows_->count() == 1) {
+            error_->setText("Нужен хотя бы один номер телефона.");
+            error_->show();
+            return;
+        }
+        phoneRows_->removeWidget(row);
+        row->hide();
+        row->deleteLater();
+        error_->hide();
+    });
+}
+
+void ContactDialog::validateForm() {
+    QLineEdit* current = nullptr;
+    try {
+        auto value = [&](int i) {
+            current = fields_[i];
+            return current->text().toStdString();
+        };
+        const auto first = Validator::validateName(value(0));
+        const auto last = Validator::validateName(value(1));
+        const auto email = Validator::validateEmail(value(5));
+        auto readNumber = [&](int i) {
+            auto* row = phoneRows_->itemAt(i)->widget();
+            current = row->findChild<QLineEdit*>();
+            const auto type = row->findChild<QComboBox*>()->currentIndex();
+            return PhoneNumber(static_cast<PhoneType>(type), current->text().toStdString());
+        };
+        Contact contact(first, last, email, readNumber(0));
+        for (int i = 1; i < phoneRows_->count(); ++i) contact.addPhone(readNumber(i));
+        contact.setPatronymic(value(2));
+        contact.setAddress(value(3));
+        contact.setBirthDate(value(4));
+        contact_ = std::move(contact);
+        accept();
+    } catch (const std::exception& error) {
+        error_->setText(current->accessibleName() + " — " + QString::fromUtf8(error.what()));
+        error_->show();
+        current->setFocus();
+        current->selectAll();
+    }
+}
+
+const Contact& ContactDialog::contact() const {
+    return contact_.value();
+}
+
+MainWindow::MainWindow(const IContactStorage& storage, const QString& source) : storage_(storage) {
+    book_.load(storage_);
+    setWindowTitle("Телефонный справочник");
+    const auto icon = addressBookIcon();
+    setWindowIcon(QIcon(icon));
+    resize(1180, 680);
+    setMinimumSize(800, 460);
+    setStyleSheet(windowStyle);
+    auto* page = new QWidget;
+    page->setObjectName("page");
+    setCentralWidget(page);
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(26, 22, 26, 18);
+    layout->setSpacing(16);
+    auto* top = new QHBoxLayout;
+    auto* logo = new QLabel;
+    logo->setPixmap(icon);
+    top->addWidget(logo);
+    top->addSpacing(6);
+    auto* title = new QLabel("Контакты");
+    title->setObjectName("title");
+    top->addWidget(title);
+    top->addStretch();
+    auto* add = button("+  Добавить контакт", "primary");
+    add->setShortcut(QKeySequence::New);
+    add->setToolTip("Новый контакт (Ctrl+N)");
+    top->addWidget(add);
+    layout->addLayout(top);
+
+    auto* tools = new QHBoxLayout;
+    search_ = new QLineEdit;
+    search_->setObjectName("search");
+    search_->setPlaceholderText("Поиск по имени, телефону, почте или адресу");
+    search_->setClearButtonEnabled(true);
+    tools->addWidget(search_, 1);
+    filterButton_ = button("Фильтры", "filters");
+    filterButton_->setCheckable(true);
+    tools->addWidget(filterButton_);
+    auto* reset = button("Сбросить", "reset");
+    tools->addWidget(reset);
+    tools->addSpacing(12);
+    editButton_ = button("Изменить", "edit");
+    deleteButton_ = button("Удалить", "danger");
+    tools->addWidget(editButton_);
+    tools->addWidget(deleteButton_);
+    layout->addLayout(tools);
+
+    auto* panel = new QWidget;
+    auto* grid = new QGridLayout(panel);
+    grid->setContentsMargins(0, 0, 0, 0);
+    for (int i = 0; i < 7; ++i) {
+        filters_[i] = new QLineEdit;
+        filters_[i]->setObjectName("filter" + QString::number(i));
+        filters_[i]->setPlaceholderText(fieldNames[i]);
+        filters_[i]->setClearButtonEnabled(true);
+        grid->addWidget(filters_[i], i / 4, i % 4);
+        connect(filters_[i], &QLineEdit::textChanged, this, &MainWindow::refresh);
+    }
+    phoneType_ = new QComboBox;
+    phoneType_->addItems({"Все типы телефонов", "Рабочий", "Домашний", "Служебный"});
+    grid->addWidget(phoneType_, 1, 3);
+    panel->hide();
+    layout->addWidget(panel);
+    connect(filterButton_, &QPushButton::toggled, panel, &QWidget::setVisible);
+    connect(phoneType_, &QComboBox::currentIndexChanged, this, &MainWindow::refresh);
+    connect(search_, &QLineEdit::textChanged, this, &MainWindow::refresh);
+    connect(reset, &QPushButton::clicked, this, &MainWindow::clearSearch);
+
+    table_ = new QTableWidget(0, std::size(columns));
+    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table_->setShowGrid(false);
+    table_->setAlternatingRowColors(true);
+    table_->setWordWrap(false);
+    table_->verticalHeader()->hide();
+    table_->setHorizontalHeaderLabels({"Фамилия", "Имя", "Отчество", "Телефоны", "Email", "Адрес", "Дата рождения"});
+    const int widths[] = {127, 112, 130, 246, 175, 160, 150};
+    for (int i = 0; i < table_->columnCount(); ++i) table_->setColumnWidth(i, widths[i]);
+    auto* header = table_->horizontalHeader();
+    header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    header->setMinimumSectionSize(80);
+    header->setSectionsClickable(true);
+    header->setSortIndicator(0, Qt::AscendingOrder);
+    header->setSortIndicatorShown(true);
+    header->setStretchLastSection(true);
+    layout->addWidget(table_, 1);
+    empty_ = new QLabel;
+    empty_->setObjectName("empty");
+    empty_->setAlignment(Qt::AlignCenter);
+    layout->addWidget(empty_, 1);
+
+    auto* bottom = new QHBoxLayout;
+    count_ = new QLabel;
+    count_->setObjectName("muted");
+    bottom->addWidget(count_);
+    bottom->addStretch();
+    auto* location = new QLabel("Хранилище · " + source);
+    location->setObjectName("muted");
+    bottom->addWidget(location);
+    layout->addLayout(bottom);
+
+    connect(header, &QHeaderView::sortIndicatorChanged, this, &MainWindow::refresh);
+    connect(table_, &QTableWidget::itemSelectionChanged, this, [this] {
+        const bool selected = selectedId().has_value();
+        editButton_->setEnabled(selected);
+        deleteButton_->setEnabled(selected);
+    });
+    connect(add, &QPushButton::clicked, this, [this] { openEditor(std::nullopt); });
+    auto edit = [this] {
+        if (auto id = selectedId()) openEditor(id);
+    };
+    connect(editButton_, &QPushButton::clicked, this, edit);
+    connect(table_, &QTableWidget::cellDoubleClicked, this, edit);
+    connect(deleteButton_, &QPushButton::clicked, this, &MainWindow::removeSelected);
+    new QShortcut(QKeySequence::Find, this, [this] { search_->setFocus(); search_->selectAll(); });
+    new QShortcut(QKeySequence(Qt::Key_Return), table_, edit, Qt::WidgetShortcut);
+    refresh();
+}
+
+std::optional<PhoneBook::Id> MainWindow::selectedId() const {
+    const auto rows = table_->selectionModel()->selectedRows();
+    if (rows.empty()) return std::nullopt;
+    return rows.front().data(Qt::UserRole).toULongLong();
+}
+
+void MainWindow::clearSearch() {
+    search_->clear();
+    for (auto* field : filters_) field->clear();
+    phoneType_->setCurrentIndex(0);
+}
+
+void MainWindow::refresh() {
+    const auto selected = selectedId();
+    std::vector<SearchFilter> filters;
+    const auto type = static_cast<ContactField>(static_cast<int>(ContactField::Phone) + phoneType_->currentIndex());
+    for (int i = 0; i < 7; ++i) {
+        const auto value = filters_[i]->text().trimmed();
+        if (!value.isEmpty()) {
+            filters.push_back({i == 6 ? type : static_cast<ContactField>(i), value.toStdString()});
+        }
+    }
+    const bool typeOnly = type != ContactField::Phone && filters_[6]->text().trimmed().isEmpty();
+    const auto active = filters.size() + (typeOnly ? 1 : 0);
+    filterButton_->setText(active ? QString("Фильтры (%1)").arg(active) : "Фильтры");
+    auto ids = book_.search(filters);
+    const auto query = search_->text().trimmed().toStdString();
+    const auto word = textKey(query);
+    const auto phone = fieldKey(ContactField::Phone, query);
+    ids.erase(std::remove_if(ids.begin(), ids.end(), [&](PhoneBook::Id id) {
+        const auto& contact = book_.getContact(id);
+        if (typeOnly && fieldValues(contact, type).empty()) return true;
+        if (query.empty()) return false;
+        for (const auto field : columns) {
+            const auto& key = field == ContactField::Phone ? phone : word;
+            if (!key.empty() && matchesFilter(contact, field, key)) return false;
+        }
+        return true;
+    }), ids.end());
+
+    const auto* header = table_->horizontalHeader();
+    const auto sort = columns[header->sortIndicatorSection()];
+    book_.sortContacts(ids, sort == ContactField::Phone ? type : sort,
+                       header->sortIndicatorOrder() == Qt::AscendingOrder);
+    table_->setUpdatesEnabled(false);
+    table_->clearSelection();
+    table_->setRowCount(static_cast<int>(ids.size()));
+    int row = 0;
+    for (auto id : ids) {
+        const auto& contact = book_.getContact(id);
+        for (int column = 0; column < table_->columnCount(); ++column) {
+            const auto text = cellText(contact, columns[column]);
+            auto* item = new QTableWidgetItem(text.isEmpty() ? "—" : text);
+            item->setToolTip(text.toHtmlEscaped().replace("\n", "<br>"));
+            if (column == 0) item->setData(Qt::UserRole, static_cast<qulonglong>(id));
+            table_->setItem(row, column, item);
+        }
+        table_->setRowHeight(row, 20 + table_->fontMetrics().lineSpacing() * contact.getPhones().size());
+        if (selected == id) table_->selectRow(row);
+        ++row;
+    }
+    table_->setUpdatesEnabled(true);
+    const bool hasSelection = selectedId().has_value();
+    editButton_->setEnabled(hasSelection);
+    deleteButton_->setEnabled(hasSelection);
+    table_->setVisible(!ids.empty());
+    empty_->setVisible(ids.empty());
+    const auto total = book_.search().size();
+    empty_->setText(total ? "<h2>Совпадений нет</h2>Измените запрос или сбросьте фильтры."
+                          : "<h2>Пока нет контактов</h2>Нажмите «Добавить контакт» или Ctrl+N.");
+    count_->setText(QString("Показано %1 из %2").arg(ids.size()).arg(total));
+}
+
+void MainWindow::openEditor(std::optional<PhoneBook::Id> id) {
+    ContactDialog dialog(id ? &book_.getContact(*id) : nullptr, this);
+    while (dialog.exec() == QDialog::Accepted) {
+        try {
+            PhoneBook updated = book_;
+            PhoneBook::Id saved;
+            if (id) {
+                saved = *id;
+                updated.editContact(saved, dialog.contact());
+            } else {
+                saved = updated.addContact(dialog.contact());
+            }
+            updated.save(storage_);
+            book_ = std::move(updated);
+            if (!id) clearSearch();
+            refresh();
+            for (int row = 0; row < table_->rowCount(); ++row) {
+                if (table_->item(row, 0)->data(Qt::UserRole).toULongLong() == saved) {
+                    table_->selectRow(row);
+                    table_->scrollToItem(table_->item(row, 0));
+                    break;
+                }
+            }
+            return;
+        } catch (const std::exception& e) {
+            QMessageBox::critical(this, "Не удалось сохранить контакт", QString::fromUtf8(e.what()));
+        }
+    }
+}
+
+void MainWindow::removeSelected() {
+    const auto id = selectedId();
+    if (!id) return;
+    const auto& contact = book_.getContact(*id);
+    const auto name = QString::fromStdString(contact.getLastName() + " " + contact.getFirstName());
+    QMessageBox confirm(QMessageBox::Question, "Удаление контакта",
+                        "Удалить контакт «" + name + "»?", QMessageBox::NoButton, this);
+    confirm.setInformativeText(QString::fromStdString(contact.getEmail()));
+    auto* remove = confirm.addButton("Удалить", QMessageBox::DestructiveRole);
+    confirm.setDefaultButton(confirm.addButton("Отмена", QMessageBox::RejectRole));
+    confirm.exec();
+    if (confirm.clickedButton() != remove) return;
+    try {
+        PhoneBook updated = book_;
+        updated.removeContact(*id);
+        updated.save(storage_);
+        book_ = std::move(updated);
+        refresh();
+    } catch (const std::exception& e) {
+        QMessageBox::critical(this, "Не удалось удалить контакт", QString::fromUtf8(e.what()));
+    }
+}
+
+#endif

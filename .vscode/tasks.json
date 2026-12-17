@@ -36,6 +36,44 @@
             "dependsOn": "Собрать проект",
             "presentation": { "focus": true, "panel": "dedicated", "clear": true },
             "problemMatcher": []
+        },
+        {
+            "label": "Настроить Qt",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "-S", ".", "-B", "build-qt", "-G", "Ninja",
+                "-DCMAKE_CXX_COMPILER=g++", "-DCMAKE_CXX_FLAGS=-pipe", "-DPHONEBOOK_WITH_QT=ON"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "Собрать Qt",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--build", "build-qt", "--target", "phonebook_gui"],
+            "dependsOn": "Настроить Qt",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Qt — Файл",
+            "type": "process",
+            "command": "${workspaceFolder}/build-qt/phonebook_gui.exe",
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Собрать Qt",
+            "problemMatcher": []
+        },
+        {
+            "label": "Qt — PostgreSQL",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", "${workspaceFolder}/tools/local-postgres.ps1",
+                "-Executable", "${workspaceFolder}/build-qt/phonebook_gui.exe"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Собрать Qt",
+            "problemMatcher": []
         }
     ]
 }
