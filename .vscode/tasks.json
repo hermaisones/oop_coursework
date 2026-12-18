@@ -1,0 +1,41 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Настроить CMake",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "-S", ".", "-B", "build", "-G", "Ninja",
+                "-DCMAKE_CXX_COMPILER=g++", "-DCMAKE_CXX_FLAGS=-pipe"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "Собрать проект",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--build", "build"],
+            "dependsOn": "Настроить CMake",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Собрать и проверить справочник",
+            "type": "process",
+            "command": "ctest",
+            "args": ["--test-dir", "build", "--output-on-failure"],
+            "dependsOn": "Собрать проект",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": []
+        },
+        {
+            "label": "Запустить справочник",
+            "type": "process",
+            "command": "${workspaceFolder}/build/phonebook.exe",
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Собрать проект",
+            "presentation": { "focus": true, "panel": "dedicated", "clear": true },
+            "problemMatcher": []
+        }
+    ]
+}
