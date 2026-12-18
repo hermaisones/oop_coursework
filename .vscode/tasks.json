@@ -1,0 +1,80 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Настроить CMake",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "-S", ".", "-B", "build", "-G", "Ninja",
+                "-DCMAKE_CXX_COMPILER=g++", "-DCMAKE_CXX_FLAGS=-pipe"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "Собрать проект",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--build", "build"],
+            "dependsOn": "Настроить CMake",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Собрать и проверить справочник",
+            "type": "process",
+            "command": "ctest",
+            "args": ["--test-dir", "build", "--output-on-failure"],
+            "dependsOn": "Собрать проект",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": []
+        },
+        {
+            "label": "Запустить справочник",
+            "type": "process",
+            "command": "${workspaceFolder}/build/phonebook.exe",
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Собрать проект",
+            "presentation": { "focus": true, "panel": "dedicated", "clear": true },
+            "problemMatcher": []
+        },
+        {
+            "label": "Настроить Qt",
+            "type": "process",
+            "command": "cmake",
+            "args": [
+                "-S", ".", "-B", "build-qt", "-G", "Ninja",
+                "-DCMAKE_CXX_COMPILER=g++", "-DCMAKE_CXX_FLAGS=-pipe",
+                "-DPHONEBOOK_WITH_QT=ON", "-DPHONEBOOK_QT_MAJOR=5"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "Собрать Qt",
+            "type": "process",
+            "command": "cmake",
+            "args": ["--build", "build-qt", "--target", "phonebook_gui"],
+            "dependsOn": "Настроить Qt",
+            "problemMatcher": "$gcc"
+        },
+        {
+            "label": "Qt — Файл",
+            "type": "process",
+            "command": "${workspaceFolder}/build-qt/phonebook_gui.exe",
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Собрать Qt",
+            "problemMatcher": []
+        },
+        {
+            "label": "Qt — PostgreSQL",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", "${workspaceFolder}/tools/local-postgres.ps1",
+                "-Executable", "${workspaceFolder}/build-qt/phonebook_gui.exe"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "dependsOn": "Собрать Qt",
+            "problemMatcher": []
+        }
+    ]
+}
